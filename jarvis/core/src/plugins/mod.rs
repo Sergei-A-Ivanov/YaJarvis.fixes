@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     future::Future,
+    net::IpAddr,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -166,6 +167,79 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
+/// Разбирает CIDR-правило `addr/prefix` (IPv4 или IPv6). None — не CIDR или синтаксис неверен.
+fn parse_cidr(rule: &str) -> Option<(IpAddr, u8)> {
+    let (addr, prefix) = rule.split_once('/')?;
+    if addr.is_empty() || prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let addr: IpAddr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    let bits = match addr {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    (prefix <= bits).then_some((addr, prefix))
+}
+
+/// ip попадает в network/prefix; ручная маска, без зависимостей. Семейства не смешиваются.
+fn ip_in_cidr(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
+    match (ip, network) {
+        (IpAddr::V4(ip), IpAddr::V4(net)) => {
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            (u32::from(ip) & mask) == (u32::from(net) & mask)
+        }
+        (IpAddr::V6(ip), IpAddr::V6(net)) => {
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+            (u128::from(ip) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Разрешён ли host по network_allow: точный хост, origin, `*.suffix` или CIDR.
+/// CIDR применяется только к IP-литералу хоста; DNS-имена не резолвятся.
+pub(crate) fn permitted_host(host: &str, origin: &str, allowed: &[String]) -> bool {
+    let host = host.to_ascii_lowercase();
+    let origin = origin.to_ascii_lowercase();
+    let ip = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host.as_str())
+        .parse::<IpAddr>()
+        .ok();
+    allowed.iter().any(|rule| {
+        let rule = rule.trim().to_ascii_lowercase();
+        if rule.is_empty() {
+            return false;
+        }
+        if let Some((network, prefix)) = parse_cidr(&rule) {
+            return ip.is_some_and(|ip| ip_in_cidr(ip, network, prefix));
+        }
+        rule == host
+            || rule == origin
+            || rule
+                .strip_prefix("*.")
+                .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
+    })
+}
+
+/// Синтаксис правила network_allow: хост, origin, `*.suffix` или корректный CIDR.
+fn valid_rule(rule: &str) -> bool {
+    let rule = rule.trim().to_ascii_lowercase();
+    if rule.is_empty() || rule.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if rule.contains("://") {
+        return reqwest::Url::parse(&rule)
+            .is_ok_and(|url| url.origin().ascii_serialization() == rule);
+    }
+    if rule == "*" || rule == "*." {
+        return false;
+    }
+    !rule.contains('/') || parse_cidr(&rule).is_some()
+}
+
 impl Manifest {
     pub fn provides(&self, cap: &str) -> bool {
         self.provides.iter().any(|c| c == cap)
@@ -231,6 +305,9 @@ impl Manifest {
         }
         if let Some(root) = self.tls_roots.iter().find(|r| !TLS_ROOTS.contains(&r.as_str())) {
             return Err(format!("tls_roots: неизвестный корень «{root}», доступен только russian_trusted"));
+        }
+        if let Some(rule) = self.network_allow.iter().find(|r| !valid_rule(r.as_str())) {
+            return Err(format!("network_allow: некорректное правило «{rule}» — нужен хост, origin, *.домен или CIDR"));
         }
         if self.api > PLUGIN_API {
             return Err(format!("плагин написан под API {}, а этот Джарвис знает {PLUGIN_API} — обновите Джарвиса", self.api));
@@ -1470,6 +1547,39 @@ mod tests {
         assert!(m.validate().unwrap_err().contains("tls_roots"));
         let parsed: Manifest = serde_json::from_value(json!({"id":"x1","tls_roots":["russian_trusted"]})).unwrap();
         assert_eq!(parsed.tls_roots, ["russian_trusted"]);
+    }
+
+    #[test]
+    fn network_allow_accepts_hosts_origins_wildcards_and_cidr() {
+        let manifest = |rules: Vec<&str>| Manifest {
+            id: "demo".into(),
+            name: "Demo".into(),
+            kind: "lua".into(),
+            main: "main.lua".into(),
+            category: "fun".into(),
+            network_allow: rules.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        };
+        let ok = manifest(vec![
+            "api.example.com",
+            "*.example.com",
+            "https://api.example.com:8443",
+            "10.0.0.0/8",
+            "192.168.0.0/16",
+            "fd00::/8",
+            "::1/128",
+        ]);
+        assert_eq!(ok.validate(), Ok(()));
+        for rule in ["192.168.0.0/33", "1.2.3.4/", "/24", "2001:db8::/129", "10.0.0.0/x",
+                     "*", "*.", "https://", "https://api.example.com/v1"] {
+            assert!(
+                manifest(vec![rule]).validate().unwrap_err().contains("network_allow"),
+                "{rule}"
+            );
+        }
+        assert_eq!(manifest(Vec::new()).validate(), Ok(()));
+        let parsed: Manifest = serde_json::from_value(json!({"id":"x1","network_allow":["192.168.0.0/16"]})).unwrap();
+        assert_eq!(parsed.network_allow, ["192.168.0.0/16"]);
     }
 
     #[test]

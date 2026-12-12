@@ -100,18 +100,10 @@ pub fn permitted_url(raw: &str, allowed: &[String]) -> Result<reqwest::Url, Stri
     {
         return Err("Недопустимый URL аудиопотока".into());
     }
-    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+    let Some(host) = url.host_str() else {
         return Err("Некорректный хост аудиопотока".into());
     };
-    let origin = url.origin().ascii_serialization();
-    let ok = allowed.iter().any(|rule| {
-        let r = rule.to_ascii_lowercase();
-        r == host
-            || r == origin
-            || r.strip_prefix("*.")
-                .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
-    });
-    if !ok {
+    if !crate::plugins::permitted_host(host, &url.origin().ascii_serialization(), allowed) {
         return Err(format!("Хост «{host}» не разрешён в network_allow плагина"));
     }
     Ok(url)
@@ -791,5 +783,57 @@ mod tests {
             (total_out as isize - expected as isize).abs() <= 4,
             "got {total_out}, expected ~{expected}"
         );
+    }
+
+    fn allow(rules: &[&str]) -> Vec<String> {
+        rules.iter().map(|rule| (*rule).to_string()).collect()
+    }
+
+    #[test]
+    fn permitted_url_keeps_exact_wildcard_and_origin_rules() {
+        let rules = allow(&[
+            "API.Example.com",
+            "*.example.org",
+            "https://secure.example.net:8443",
+        ]);
+        assert!(permitted_url("http://api.example.com/x", &rules).is_ok());
+        assert!(permitted_url("https://sub.example.org/x", &rules).is_ok());
+        assert!(permitted_url("https://example.org/x", &rules).is_err());
+        assert!(permitted_url("https://secure.example.net:8443/x", &rules).is_ok());
+        assert!(permitted_url("https://secure.example.net/x", &rules).is_err());
+        assert!(permitted_url("http://evil.example/x", &rules).is_err());
+    }
+
+    #[test]
+    fn permitted_url_matches_ipv4_and_ipv6_cidr() {
+        let v4 = allow(&["192.168.0.0/16", "10.0.0.0/8"]);
+        assert!(permitted_url("http://192.168.1.50/x", &v4).is_ok());
+        assert!(permitted_url("http://10.200.3.4/x", &v4).is_ok());
+        assert!(permitted_url("http://8.8.8.8/x", &v4).is_err());
+        // CIDR не резолвит DNS: имя localhost не покрыто подсетью 127.0.0.0/8.
+        assert!(permitted_url("http://localhost/x", &allow(&["127.0.0.0/8"])).is_err());
+        let v6 = allow(&["::1/128"]);
+        assert!(permitted_url("http://[::1]:8080/x", &v6).is_ok());
+        assert!(permitted_url("http://[::2]:8080/x", &v6).is_err());
+        let net6 = allow(&["2001:db8::/32"]);
+        assert!(permitted_url("http://[2001:db8:abcd::1]/x", &net6).is_ok());
+        assert!(permitted_url("http://[2001:db9::1]/x", &net6).is_err());
+    }
+
+    #[test]
+    fn permitted_url_ignores_malformed_cidr_rules() {
+        for rule in [
+            "192.168.0.0/33",
+            "1.2.3.4/",
+            "/24",
+            "2001:db8::/129",
+            "10.0.0.0/x",
+        ] {
+            assert!(
+                permitted_url("http://10.0.0.1/x", &allow(&[rule])).is_err(),
+                "{rule}"
+            );
+        }
+        assert!(permitted_url("http://10.0.0.1/x", &allow(&["10.0.0.0/8"])).is_ok());
     }
 }
